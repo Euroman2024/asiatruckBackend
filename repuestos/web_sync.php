@@ -1,0 +1,142 @@
+<?php
+// Sincronización con la página web (empresas con el módulo 'pagina_web').
+//
+// Proformas es la fuente oficial: cada vez que se crea o edita un repuesto, o cambia su stock
+// por un movimiento del kárdex, se envía a la web (POST /sincronizacion/repuestos, por SKU).
+//   - 'completo': nombre, descripción, precio, categoría, marcas, fotos y stock
+//   - 'stock':    solo el stock (no reenvía las fotos)
+// El envío se hace al terminar la petición, con los datos que quedaron guardados en la base.
+// Si la web no responde, el repuesto queda con web_error y se puede reenviar desde Inventario.
+//
+// Requiere conexion.php (conectar_empresa, $empresa_actual) y permisos.php (modulo_activo).
+
+$GLOBALS['web_pendientes'] = [];
+
+/** Marca un repuesto para enviarlo a la web al terminar la petición */
+function web_marcar_repuesto($repuesto_id, $tipo = 'completo') {
+    if (!modulo_activo('pagina_web')) {
+        return;
+    }
+    $id = (int)$repuesto_id;
+    if (($GLOBALS['web_pendientes'][$id] ?? null) !== 'completo') {
+        $GLOBALS['web_pendientes'][$id] = $tipo;
+    }
+}
+
+function web_config() {
+    global $empresa_actual;
+    static $config = null;
+    if ($config === null) {
+        $archivo = __DIR__ . '/pagina_web.php';
+        $config = file_exists($archivo) ? require $archivo : [];
+    }
+    return $config[$empresa_actual] ?? null;
+}
+
+/**
+ * Envía un repuesto a la web y guarda el resultado en repuestos.web_sincronizado_en / web_error.
+ * Devuelve ['ok' => bool, 'error' => string|null, 'sin_conexion' => bool]
+ */
+function web_enviar_repuesto($conn, $repuesto_id, $tipo = 'completo') {
+    $config = web_config();
+    if (!$config) {
+        return ['ok' => false, 'error' => 'La conexión con la página web no está configurada', 'sin_conexion' => true];
+    }
+
+    $stmt = $conn->prepare(
+        "SELECT r.id, r.codigo, r.descripcion, r.notas, r.precio, r.stock, r.imagenes, c.nombre AS categoria
+           FROM repuestos r LEFT JOIN categorias_repuestos c ON c.id = r.categoria_id
+          WHERE r.id = ?"
+    );
+    $stmt->bind_param('i', $repuesto_id);
+    $stmt->execute();
+    $r = $stmt->get_result()->fetch_assoc();
+    if (!$r) {
+        return ['ok' => false, 'error' => 'El repuesto no existe', 'sin_conexion' => false];
+    }
+
+    $datos = ['sku' => $r['codigo'], 'stock' => max(0, (int)$r['stock'])];
+    if ($tipo === 'completo') {
+        $marcas = [];
+        $q = $conn->query("SELECT m.nombre FROM repuesto_marcas rm JOIN marcas m ON m.id = rm.marca_id WHERE rm.repuesto_id = " . (int)$repuesto_id);
+        while ($q && $m = $q->fetch_assoc()) {
+            $marcas[] = $m['nombre'];
+        }
+        $imagenes = json_decode($r['imagenes'] ?? '[]', true);
+        $datos += [
+            'nombre' => $r['descripcion'],                     // en proformas la "descripción" es el nombre del repuesto
+            'descripcion' => $r['notas'] ?: null,
+            'precio' => (float)$r['precio'],                   // precio unitario sin IVA
+            'categoria' => $r['categoria'] ?: 'Sin categoría',
+            'marcas' => $marcas,
+            'imagenes' => is_array($imagenes) ? $imagenes : [],
+        ];
+    }
+
+    $curl = curl_init(rtrim($config['url'], '/') . '/sincronizacion/repuestos');
+    curl_setopt_array($curl, [
+        CURLOPT_POST => true,
+        CURLOPT_POSTFIELDS => json_encode($datos),
+        CURLOPT_HTTPHEADER => ['Content-Type: application/json', 'x-clave-sincronizacion: ' . $config['clave']],
+        CURLOPT_RETURNTRANSFER => true,
+        CURLOPT_CONNECTTIMEOUT => 3,
+        CURLOPT_TIMEOUT => 20,
+    ]);
+    $respuesta = curl_exec($curl);
+    $codigo = (int)curl_getinfo($curl, CURLINFO_HTTP_CODE);
+    $error_red = curl_errno($curl) ? curl_error($curl) : null;
+    curl_close($curl);
+
+    if ($error_red) {
+        $resultado = ['ok' => false, 'error' => "La página web no responde ($error_red)", 'sin_conexion' => true];
+    } elseif ($codigo >= 200 && $codigo < 300) {
+        $resultado = ['ok' => true, 'error' => null, 'sin_conexion' => false];
+    } else {
+        $cuerpo = json_decode((string)$respuesta, true);
+        $mensaje = is_array($cuerpo['message'] ?? null) ? implode('. ', $cuerpo['message']) : ($cuerpo['message'] ?? "HTTP $codigo");
+        $resultado = ['ok' => false, 'error' => "La página web rechazó el repuesto: $mensaje", 'sin_conexion' => false];
+    }
+
+    web_guardar_resultado($conn, $repuesto_id, $resultado);
+    return $resultado;
+}
+
+function web_guardar_resultado($conn, $repuesto_id, array $resultado) {
+    if ($resultado['ok']) {
+        $stmt = $conn->prepare("UPDATE repuestos SET web_sincronizado_en = NOW(), web_error = NULL WHERE id = ?");
+        $stmt->bind_param('i', $repuesto_id);
+    } else {
+        $error = mb_substr($resultado['error'], 0, 500);
+        $stmt = $conn->prepare("UPDATE repuestos SET web_error = ? WHERE id = ?");
+        $stmt->bind_param('si', $error, $repuesto_id);
+    }
+    $stmt->execute();
+}
+
+/** Envía todo lo marcado. Si la web no responde, no insiste con el resto (quedan con error para reenviar) */
+function web_procesar_pendientes($conn) {
+    $pendientes = $GLOBALS['web_pendientes'];
+    $GLOBALS['web_pendientes'] = [];
+    $sin_conexion = null;
+    foreach ($pendientes as $id => $tipo) {
+        if ($sin_conexion) {
+            web_guardar_resultado($conn, $id, $sin_conexion);
+            continue;
+        }
+        $resultado = web_enviar_repuesto($conn, $id, $tipo);
+        if ($resultado['sin_conexion']) {
+            $sin_conexion = $resultado;
+        }
+    }
+}
+
+// Al terminar la petición: las APIs cierran su conexión antes, así que se abre una nueva
+register_shutdown_function(function () {
+    global $empresa_actual, $conexion;
+    if (empty($GLOBALS['web_pendientes']) || !$empresa_actual) {
+        return;
+    }
+    if (conectar_empresa($empresa_actual) && !$conexion->connect_errno) {
+        web_procesar_pendientes($conexion);
+    }
+});

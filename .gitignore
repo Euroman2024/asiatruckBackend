@@ -1,0 +1,29 @@
+# Clave de firma de sesiones: cada instalación genera la suya (ver secreto_jwt.example.php)
+repuestos/secreto_jwt.php
+
+# Cuentas de correo de cada empresa (contraseñas) (ver correo_empresas.example.php)
+repuestos/correo_empresas.php
+
+# Conexión con la página web (clave de sincronización) (ver pagina_web.example.php)
+repuestos/pagina_web.php
+
+# Dependencias de Composer: se instalan con "composer install"
+/vendor/
+
+# Variables de entorno
+.env
+.env.*
+
+# Respaldos, volcados de base de datos y logs
+*.sql
+!migraciones/*.sql
+*.log
+*.bak
+*.zip
+repuestos/debug_*.txt
+
+# Sistema operativo / editores
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/

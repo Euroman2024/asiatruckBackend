@@ -1,0 +1,29 @@
+# Bloquea por web todo lo que no es una API: respaldos, logs, código fuente y archivos internos.
+# Las APIs (repuestos/api_*.php) siguen funcionando igual.
+
+# Carpeta .git (historial y código fuente)
+RedirectMatch 404 /\.git
+
+# Librerías: solo se cargan desde PHP, nunca por el navegador
+RedirectMatch 404 /vendor/
+RedirectMatch 404 /repuestos/fpdf182/
+
+# Respaldos de base de datos, logs, textos y archivos de configuración
+<FilesMatch "\.(sql|log|txt|zip|md|lock|json|yaml|yml|env|ini|bak)$">
+    Require all denied
+</FilesMatch>
+
+# Archivos PHP internos que no son APIs
+<FilesMatch "^(conexion|configuracion|jwt_helper|secreto_jwt|empresas|correo_empresas|permisos|inventario_lib|pagina_web|web_sync|test_api)\.php$">
+    Require all denied
+</FilesMatch>
+
+# Plantillas de configuración (*.example.php)
+<FilesMatch "\.example\.php$">
+    Require all denied
+</FilesMatch>
+
+# Migraciones de la base de datos: solo para el administrador del servidor
+RedirectMatch 404 /migraciones/
+
+Options -Indexes
