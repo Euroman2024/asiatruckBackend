@@ -36,7 +36,8 @@ return [
     'asiatruk' => [
         'habilitada' => true,
         'nombre' => 'Asiatruk',
-        'base' => 'sistema_proformas_asiatruk',
+        // En el servidor se puede usar otro nombre de base con la variable de entorno DB_NAME
+        'base' => getenv('DB_NAME') ?: 'sistema_proformas_asiatruk',
         'dominio_correo' => null,
         'modulos' => [
             'ingresos_egresos' => true,

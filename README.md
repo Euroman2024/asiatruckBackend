@@ -39,8 +39,8 @@ En `repuestos/configuracion.php` pon la dirección del frontend en `origenes_per
 
 ### Base de datos
 
-La conexión usa las variables de entorno `DB_HOST`, `DB_USER` y `DB_PASS` (por defecto `localhost` / `root` / sin clave,
-solo para desarrollo). En producción crea un usuario solo para esta base:
+La conexión usa las variables de entorno `DB_HOST`, `DB_USER`, `DB_PASS` y `DB_NAME` (por defecto `localhost` / `root` /
+sin clave / `sistema_proformas_asiatruk`, solo para desarrollo). En producción crea un usuario solo para esta base:
 
 ```sql
 CREATE USER 'asiatruk_app'@'localhost' IDENTIFIED BY 'una-clave-larga';
