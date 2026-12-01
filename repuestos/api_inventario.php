@@ -257,7 +257,27 @@ try {
                 $ids = !empty($input['repuesto_id'])
                     ? [(int)$input['repuesto_id']]
                     : array_column(inv_ejecutar($conn, "SELECT id FROM repuestos ORDER BY id")->get_result()->fetch_all(MYSQLI_ASSOC), 'id');
-                $resumen = ['enviados' => 0, 'errores' => 0, 'detalle_errores' => []];
+                $resumen = ['enviados' => 0, 'errores' => 0, 'detalle_errores' => [], 'catalogo_enviado' => 0];
+                // Envío completo: primero las categorías y marcas activas (también las que aún no tienen repuestos)
+                if (empty($input['repuesto_id'])) {
+                    $catalogo = [
+                        'categoria' => "SELECT nombre FROM categorias_repuestos WHERE estado IS NULL OR estado = 'activo' ORDER BY nombre",
+                        'marca' => modulo_activo('marcas') ? "SELECT nombre FROM marcas WHERE estado = 'activo' ORDER BY nombre" : null,
+                    ];
+                    foreach ($catalogo as $tipo_web => $sql) {
+                        if (!$sql) continue;
+                        foreach (inv_ejecutar($conn, $sql)->get_result()->fetch_all(MYSQLI_ASSOC) as $fila) {
+                            $r = web_enviar_catalogo($tipo_web, 'guardar', $fila['nombre']);
+                            if ($r['ok']) { $resumen['catalogo_enviado']++; continue; }
+                            $resumen['errores']++;
+                            if (count($resumen['detalle_errores']) < 10) $resumen['detalle_errores'][] = $r['error'];
+                            if ($r['sin_conexion']) {
+                                echo json_encode(['success' => false] + $resumen);
+                                break 3; // la web no responde: no tiene sentido seguir
+                            }
+                        }
+                    }
+                }
                 foreach ($ids as $id) {
                     $r = web_enviar_repuesto($conn, (int)$id, 'completo');
                     if ($r['ok']) {

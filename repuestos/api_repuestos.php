@@ -424,9 +424,13 @@ switch ($method) {
                     break;
                 }
             }
+            $fila_codigo = $conn->query("SELECT codigo FROM repuestos WHERE id = $id");
+            $codigo_eliminado = $fila_codigo ? ($fila_codigo->fetch_row()[0] ?? null) : null;
             $sql = "DELETE FROM repuestos WHERE id = $id";
             if ($conn->query($sql)) {
-                echo json_encode(['success' => true]);
+                // También deja de mostrarse en la página web
+                $sync = ($codigo_eliminado !== null && modulo_activo('pagina_web')) ? web_eliminar_repuesto($codigo_eliminado) : null;
+                echo json_encode(['success' => true, 'sincronizacion_web' => $sync]);
             } else {
                 http_response_code(400);
                 echo json_encode(['error' => $conn->error]);

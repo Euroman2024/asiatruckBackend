@@ -5,7 +5,9 @@
 // por un movimiento del kárdex, se envía a la web (POST /sincronizacion/repuestos, por SKU).
 //   - 'completo': nombre, descripción, precio, categoría, marcas, fotos y stock
 //   - 'stock':    solo el stock (no reenvía las fotos)
-// El envío se hace al terminar la petición, con los datos que quedaron guardados en la base.
+// Un repuesto inactivo, descontinuado o eliminado se quita de la página (POST /sincronizacion/repuestos/eliminar).
+// Las categorías y marcas (crear, renombrar, desactivar) van por POST /sincronizacion/catalogos.
+// El envío de repuestos se hace al terminar la petición, con los datos que quedaron guardados en la base.
 // Si la web no responde, el repuesto queda con web_error y se puede reenviar desde Inventario.
 //
 // Requiere conexion.php (conectar_empresa, $empresa_actual) y permisos.php (modulo_activo).
@@ -44,7 +46,7 @@ function web_enviar_repuesto($conn, $repuesto_id, $tipo = 'completo') {
     }
 
     $stmt = $conn->prepare(
-        "SELECT r.id, r.codigo, r.descripcion, r.notas, r.precio, r.stock, r.imagenes, c.nombre AS categoria
+        "SELECT r.id, r.codigo, r.descripcion, r.notas, r.precio, r.stock, r.imagenes, r.estado, c.nombre AS categoria
            FROM repuestos r LEFT JOIN categorias_repuestos c ON c.id = r.categoria_id
           WHERE r.id = ?"
     );
@@ -53,6 +55,13 @@ function web_enviar_repuesto($conn, $repuesto_id, $tipo = 'completo') {
     $r = $stmt->get_result()->fetch_assoc();
     if (!$r) {
         return ['ok' => false, 'error' => 'El repuesto no existe', 'sin_conexion' => false];
+    }
+
+    // Inactivo o descontinuado: deja de mostrarse en la página (se borra allá; aquí queda con su historial)
+    if (($r['estado'] ?? 'activo') !== 'activo') {
+        $resultado = web_eliminar_repuesto($r['codigo']);
+        web_guardar_resultado($conn, $repuesto_id, $resultado);
+        return $resultado;
     }
 
     $datos = ['sku' => $r['codigo'], 'stock' => max(0, (int)$r['stock'])];
@@ -73,7 +82,23 @@ function web_enviar_repuesto($conn, $repuesto_id, $tipo = 'completo') {
         ];
     }
 
-    $curl = curl_init(rtrim($config['url'], '/') . '/sincronizacion/repuestos');
+    $resultado = web_post('/sincronizacion/repuestos', $datos, 'el repuesto');
+    web_guardar_resultado($conn, $repuesto_id, $resultado);
+    return $resultado;
+}
+
+/**
+ * POST a la página web con la clave de sincronización.
+ * Devuelve ['ok' => bool, 'error' => string|null, 'sin_conexion' => bool]
+ *   sin_conexion = true: la web no respondió o no está configurada (el cambio local sigue adelante)
+ *   ok = false y sin_conexion = false: la web RECHAZÓ el cambio (p. ej. la categoría está en uso allá)
+ */
+function web_post($ruta, array $datos, $que = 'el cambio') {
+    $config = web_config();
+    if (!$config) {
+        return ['ok' => false, 'error' => 'La conexión con la página web no está configurada', 'sin_conexion' => true];
+    }
+    $curl = curl_init(rtrim($config['url'], '/') . $ruta);
     curl_setopt_array($curl, [
         CURLOPT_POST => true,
         CURLOPT_POSTFIELDS => json_encode($datos),
@@ -87,18 +112,42 @@ function web_enviar_repuesto($conn, $repuesto_id, $tipo = 'completo') {
     $error_red = curl_errno($curl) ? curl_error($curl) : null;
     curl_close($curl);
 
-    if ($error_red) {
-        $resultado = ['ok' => false, 'error' => "La página web no responde ($error_red)", 'sin_conexion' => true];
-    } elseif ($codigo >= 200 && $codigo < 300) {
-        $resultado = ['ok' => true, 'error' => null, 'sin_conexion' => false];
-    } else {
-        $cuerpo = json_decode((string)$respuesta, true);
-        $mensaje = is_array($cuerpo['message'] ?? null) ? implode('. ', $cuerpo['message']) : ($cuerpo['message'] ?? "HTTP $codigo");
-        $resultado = ['ok' => false, 'error' => "La página web rechazó el repuesto: $mensaje", 'sin_conexion' => false];
+    if ($error_red || $codigo === 0 || $codigo >= 500) {
+        $detalle = $error_red ?: "HTTP $codigo";
+        return ['ok' => false, 'error' => "La página web no responde ($detalle)", 'sin_conexion' => true];
     }
+    if ($codigo >= 200 && $codigo < 300) {
+        return ['ok' => true, 'error' => null, 'sin_conexion' => false];
+    }
+    $cuerpo = json_decode((string)$respuesta, true);
+    $mensaje = is_array($cuerpo['message'] ?? null) ? implode('. ', $cuerpo['message']) : ($cuerpo['message'] ?? "HTTP $codigo");
+    return ['ok' => false, 'error' => "La página web rechazó $que: $mensaje", 'sin_conexion' => false];
+}
 
-    web_guardar_resultado($conn, $repuesto_id, $resultado);
-    return $resultado;
+/** Quita un repuesto de la página web (eliminado, inactivo o descontinuado en proformas) */
+function web_eliminar_repuesto($codigo) {
+    if (!modulo_activo('pagina_web')) {
+        return ['ok' => true, 'error' => null, 'sin_conexion' => false];
+    }
+    return web_post('/sincronizacion/repuestos/eliminar', ['sku' => (string)$codigo], 'la eliminación del repuesto');
+}
+
+/**
+ * Envía a la web una categoría o marca.
+ *   $tipo:   'categoria' | 'marca'
+ *   $accion: 'guardar' (crear, renombrar o reactivar) | 'eliminar' (desactivada en proformas)
+ * Se llama ANTES de confirmar el cambio local: si la web lo rechaza, el cambio no se hace aquí.
+ */
+function web_enviar_catalogo($tipo, $accion, $nombre, $nombre_anterior = null) {
+    if (!modulo_activo('pagina_web')) {
+        return ['ok' => true, 'error' => null, 'sin_conexion' => false];
+    }
+    $datos = ['tipo' => $tipo, 'accion' => $accion, 'nombre' => (string)$nombre];
+    if ($nombre_anterior !== null && $nombre_anterior !== $nombre) {
+        $datos['nombre_anterior'] = (string)$nombre_anterior;
+    }
+    $que = $tipo === 'marca' ? 'la marca' : 'la categoría';
+    return web_post('/sincronizacion/catalogos', $datos, $que);
 }
 
 function web_guardar_resultado($conn, $repuesto_id, array $resultado) {

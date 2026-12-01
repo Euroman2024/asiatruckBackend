@@ -1,13 +1,16 @@
 <?php
-// Cambios que llegan DESDE la página web (cuando se crea o edita un repuesto en su panel).
+// Cambios que llegan DESDE la página web (cuando se edita el catálogo en su panel).
 // No usa sesión de usuario: la web se identifica con la clave compartida de pagina_web.php
 // (header "x-clave-sincronizacion"), que además indica de qué empresa es.
 //
-//   POST  { sku, sku_anterior?, nombre, descripcion?, precio, categoria, marcas[], imagenes[] }
+//   POST                              { sku, sku_anterior?, nombre, descripcion?, precio, categoria, marcas[], imagenes[] }
+//        → actualiza (o crea) el repuesto por código = SKU. NUNCA toca el stock: solo cambia con el kárdex.
+//   POST ?recurso=repuesto_eliminar   { sku }
+//        → el repuesto se eliminó en la web: aquí queda INACTIVO (conserva su historial de kárdex)
+//   POST ?recurso=catalogo            { tipo: categoria|marca, accion: guardar|eliminar, nombre, nombre_anterior?, descripcion? }
+//        → guardar: crea, renombra (busca por nombre_anterior) o reactiva. eliminar: la deja inactiva.
 //
-// - Actualiza (o crea) el repuesto por código = SKU.
-// - NUNCA toca el stock: solo cambia con el kárdex. Un repuesto creado desde la web nace con stock 0.
-// - No reenvía nada a la web (evita que los cambios reboten entre los dos sistemas).
+// No reenvía nada a la web (evita que los cambios reboten entre los dos sistemas).
 header("Access-Control-Allow-Origin: *");
 header("Access-Control-Allow-Methods: POST, OPTIONS");
 header("Access-Control-Allow-Headers: Content-Type, x-clave-sincronizacion");
@@ -49,23 +52,106 @@ if (!modulo_activo('pagina_web')) {
 $usuario_actual = ['user_id' => 0, 'nombre' => 'Página web', 'rol' => 'superadmin'];
 
 $input = json_decode(file_get_contents('php://input'), true) ?: [];
-$sku = trim((string)($input['sku'] ?? ''));
-$sku_anterior = trim((string)($input['sku_anterior'] ?? '')) ?: $sku;
-if ($sku === '' || mb_strlen($sku) > 50) {
-    responder(400, ['error' => 'SKU no válido']);
+$recurso = $_GET['recurso'] ?? 'repuesto';
+
+function limpiar_nombre($valor) {
+    return trim(preg_replace('/\s+/', ' ', (string)$valor));
 }
 
-/** Id por nombre (sin distinguir mayúsculas); si no existe se crea */
+/** Id por nombre (sin distinguir mayúsculas); si no existe se crea y si estaba inactiva se reactiva */
 function id_por_nombre($conn, $tabla, $nombre) {
-    $nombre = trim(preg_replace('/\s+/', ' ', $nombre));
-    $fila = inv_ejecutar($conn, "SELECT id FROM $tabla WHERE LOWER(nombre) = LOWER(?) LIMIT 1", 's', $nombre)->get_result()->fetch_assoc();
-    if ($fila) return (int)$fila['id'];
+    $nombre = limpiar_nombre($nombre);
+    $fila = inv_ejecutar($conn, "SELECT id, estado FROM $tabla WHERE LOWER(nombre) = LOWER(?) LIMIT 1", 's', $nombre)->get_result()->fetch_assoc();
+    if ($fila) {
+        if ($fila['estado'] === 'inactivo') inv_ejecutar($conn, "UPDATE $tabla SET estado = 'activo' WHERE id = ?", 'i', $fila['id']);
+        return (int)$fila['id'];
+    }
     inv_ejecutar($conn, "INSERT INTO $tabla (nombre, estado) VALUES (?, 'activo')", 's', $nombre);
     return (int)$conn->insert_id;
 }
 
 try {
-    $resultado = en_transaccion($conn, function () use ($conn, $input, $sku, $sku_anterior) {
+    if ($recurso === 'catalogo') {
+        responder(200, ['success' => true] + sincronizar_catalogo($conn, $input));
+    }
+    if ($recurso === 'repuesto_eliminar') {
+        $sku = trim((string)($input['sku'] ?? ''));
+        if ($sku === '') responder(400, ['error' => 'SKU no válido']);
+        $fila = inv_ejecutar($conn, "SELECT id FROM repuestos WHERE codigo = ?", 's', $sku)->get_result()->fetch_assoc();
+        if (!$fila) responder(200, ['success' => true, 'accion' => 'no_existia', 'sku' => $sku]);
+        inv_ejecutar($conn, "UPDATE repuestos SET estado = 'inactivo', fecha_actualizacion = NOW(), web_sincronizado_en = NOW(), web_error = NULL WHERE id = ?", 'i', $fila['id']);
+        responder(200, ['success' => true, 'accion' => 'desactivado', 'sku' => $sku]);
+    }
+    if ($recurso !== 'repuesto') {
+        responder(400, ['error' => 'Recurso no válido']);
+    }
+    responder(200, ['success' => true] + sincronizar_repuesto($conn, $input));
+} catch (Throwable $e) {
+    inv_responder_error($e);
+}
+
+/** Categoría o marca que llega de la web */
+function sincronizar_catalogo($conn, array $input) {
+    $tablas = ['categoria' => 'categorias_repuestos', 'marca' => 'marcas'];
+    $tipo = $input['tipo'] ?? '';
+    $accion = $input['accion'] ?? '';
+    $nombre = limpiar_nombre($input['nombre'] ?? '');
+    $anterior = limpiar_nombre($input['nombre_anterior'] ?? '') ?: $nombre;
+    if (!isset($tablas[$tipo]) || !in_array($accion, ['guardar', 'eliminar'], true) || $nombre === '' || mb_strlen($nombre) > 100) {
+        throw new ErrorInventario('Datos de catálogo no válidos');
+    }
+    $tabla = $tablas[$tipo];
+    $singular = $tipo === 'marca' ? 'marca' : 'categoría';
+
+    return en_transaccion($conn, function () use ($conn, $tabla, $tipo, $accion, $nombre, $anterior, $singular, $input) {
+        $actual = inv_ejecutar($conn, "SELECT id, nombre FROM $tabla WHERE LOWER(nombre) = LOWER(?) LIMIT 1 FOR UPDATE", 's', $anterior)
+            ->get_result()->fetch_assoc();
+
+        if ($accion === 'eliminar') {
+            if (!$actual) return ['accion' => 'no_existia', 'nombre' => $nombre];
+            $sql = $tipo === 'categoria'
+                ? "SELECT COUNT(*) FROM repuestos WHERE categoria_id = ? AND estado = 'activo'"
+                : "SELECT COUNT(*) FROM repuesto_marcas rm JOIN repuestos r ON r.id = rm.repuesto_id WHERE rm.marca_id = ? AND r.estado = 'activo'";
+            $en_uso = (int)inv_ejecutar($conn, $sql, 'i', $actual['id'])->get_result()->fetch_row()[0];
+            if ($en_uso > 0) {
+                throw new ErrorInventario("En el sistema de proformas la $singular \"{$actual['nombre']}\" la usan $en_uso "
+                    . ($en_uso === 1 ? 'repuesto activo' : 'repuestos activos'), 409);
+            }
+            inv_ejecutar($conn, "UPDATE $tabla SET estado = 'inactivo' WHERE id = ?", 'i', $actual['id']);
+            return ['accion' => 'desactivada', 'nombre' => $actual['nombre']];
+        }
+
+        // guardar: renombrar / reactivar la existente, o crearla
+        if ($actual) {
+            $otra = inv_ejecutar($conn, "SELECT id FROM $tabla WHERE LOWER(nombre) = LOWER(?) AND id <> ?", 'si', $nombre, $actual['id'])
+                ->get_result()->fetch_assoc();
+            if ($otra) {
+                throw new ErrorInventario("En el sistema de proformas ya existe otra $singular llamada \"$nombre\"", 409);
+            }
+            inv_ejecutar($conn, "UPDATE $tabla SET nombre = ?, estado = 'activo' WHERE id = ?", 'si', $nombre, $actual['id']);
+            $id = (int)$actual['id'];
+            $resultado = $actual['nombre'] === $nombre ? 'actualizada' : 'renombrada';
+        } else {
+            $id = id_por_nombre($conn, $tabla, $nombre); // por si ya existía con el nombre nuevo
+            $resultado = 'creada';
+        }
+        if ($tipo === 'categoria' && array_key_exists('descripcion', $input)) {
+            $descripcion = trim((string)$input['descripcion']) ?: null;
+            inv_ejecutar($conn, "UPDATE categorias_repuestos SET descripcion = ? WHERE id = ?", 'si', $descripcion, $id);
+        }
+        return ['accion' => $resultado, 'id' => $id, 'nombre' => $nombre];
+    });
+}
+
+/** Repuesto que llega de la web (creado o editado en su panel) */
+function sincronizar_repuesto($conn, array $input) {
+    $sku = trim((string)($input['sku'] ?? ''));
+    $sku_anterior = trim((string)($input['sku_anterior'] ?? '')) ?: $sku;
+    if ($sku === '' || mb_strlen($sku) > 50) {
+        throw new ErrorInventario('SKU no válido');
+    }
+
+    return en_transaccion($conn, function () use ($conn, $input, $sku, $sku_anterior) {
         $existente = inv_ejecutar($conn, "SELECT id FROM repuestos WHERE codigo = ? FOR UPDATE", 's', $sku_anterior)->get_result()->fetch_assoc();
 
         $nombre = isset($input['nombre']) ? trim((string)$input['nombre']) : null;
@@ -91,6 +177,8 @@ try {
             if ($notas !== false) inv_ejecutar($conn, "UPDATE repuestos SET notas = ? WHERE id = ?", 'si', $notas, $id);
             if ($precio !== null) inv_ejecutar($conn, "UPDATE repuestos SET precio = ? WHERE id = ?", 'di', $precio, $id);
             if ($categoria_id) inv_ejecutar($conn, "UPDATE repuestos SET categoria_id = ? WHERE id = ?", 'ii', $categoria_id, $id);
+            // Si se publica (o se edita) en la web es porque está a la venta: queda activo
+            inv_ejecutar($conn, "UPDATE repuestos SET estado = 'activo' WHERE id = ?", 'i', $id);
             $accion = 'actualizado';
         } else {
             if (!$nombre || $precio === null || !$categoria_id) {
@@ -126,7 +214,4 @@ try {
 
         return ['accion' => $accion, 'id' => $id, 'sku' => $sku];
     });
-    responder(200, ['success' => true] + $resultado);
-} catch (Throwable $e) {
-    inv_responder_error($e);
 }
