@@ -5,6 +5,7 @@
 //
 //   POST                              { sku, sku_anterior?, nombre, descripcion?, precio, categoria, marcas[], imagenes[] }
 //        → actualiza (o crea) el repuesto por código = SKU. NUNCA toca el stock: solo cambia con el kárdex.
+//          Responde con su codigo_cliente (si no tenía, se genera) para que la web lo muestre en vez del SKU.
 //   POST ?recurso=repuesto_eliminar   { sku }
 //        → el repuesto se eliminó en la web: aquí queda INACTIVO (conserva su historial de kárdex)
 //   POST ?recurso=catalogo            { tipo: categoria|marca, accion: guardar|eliminar, nombre, nombre_anterior?, descripcion? }
@@ -212,6 +213,10 @@ function sincronizar_repuesto($conn, array $input) {
         // Los dos sistemas quedan iguales
         inv_ejecutar($conn, "UPDATE repuestos SET fecha_actualizacion = NOW(), web_sincronizado_en = NOW(), web_error = NULL WHERE id = ?", 'i', $id);
 
-        return ['accion' => $accion, 'id' => $id, 'sku' => $sku];
+        // Código cliente (el público): se genera aquí si no tiene y se devuelve para que la web lo guarde
+        $cod_actual = inv_ejecutar($conn, "SELECT Cod_Clientes FROM repuestos WHERE id = ?", 'i', $id)->get_result()->fetch_row()[0] ?? '';
+        $codigo_cliente = codigo_cliente_asegurar($conn, $id, $sku, $cod_actual);
+
+        return ['accion' => $accion, 'id' => $id, 'sku' => $sku, 'codigo_cliente' => $codigo_cliente];
     });
 }

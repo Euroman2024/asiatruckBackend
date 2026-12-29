@@ -3,7 +3,8 @@
 //
 // Proformas es la fuente oficial: cada vez que se crea o edita un repuesto, o cambia su stock
 // por un movimiento del kárdex, se envía a la web (POST /sincronizacion/repuestos, por SKU).
-//   - 'completo': nombre, descripción, precio, categoría, marcas, fotos y stock
+//   - 'completo': código cliente, nombre, descripción, precio, categoría, marcas, fotos y stock
+//                 (si el repuesto no tiene código cliente, se genera aquí: ver codigo_cliente_generar)
 //   - 'stock':    solo el stock (no reenvía las fotos)
 // Un repuesto inactivo, descontinuado o eliminado se quita de la página (POST /sincronizacion/repuestos/eliminar).
 // Las categorías y marcas (crear, renombrar, desactivar) van por POST /sincronizacion/catalogos.
@@ -36,6 +37,44 @@ function web_config() {
 }
 
 /**
+ * Código cliente: el que ve el público en la página (el código interno de bodega no se publica).
+ * Regla: 2 primeros + 2 últimos números del código interno (1297.304.506ZF → 1206).
+ * Si otro repuesto ya lo tiene, se agrega una letra: 1206, 1206B, 1206C…
+ */
+function codigo_cliente_generar($conn, $codigo, $repuesto_id) {
+    $base_texto = preg_replace('/\D/', '', (string)$codigo);
+    if ($base_texto === '') $base_texto = strtoupper(preg_replace('/[^A-Za-z0-9]/', '', (string)$codigo));
+    if ($base_texto === '') $base_texto = (string)$repuesto_id;
+    $base = substr($base_texto, 0, 2) . substr($base_texto, -2);
+
+    $stmt = $conn->prepare("SELECT 1 FROM repuestos WHERE Cod_Clientes = ? AND id <> ? LIMIT 1");
+    $candidato = $base;
+    for ($n = 1; ; $n++) {
+        $stmt->bind_param('si', $candidato, $repuesto_id);
+        $stmt->execute();
+        if (!$stmt->get_result()->fetch_row()) {
+            return $candidato;
+        }
+        // n = 1 → B, n = 2 → C … después de la Z: 1206-26, 1206-27…
+        $candidato = $n < 25 ? $base . chr(ord('A') + $n) : $base . '-' . ($n + 1);
+    }
+}
+
+/** Devuelve el código cliente del repuesto; si no tiene, lo genera y lo guarda */
+function codigo_cliente_asegurar($conn, $repuesto_id, $codigo, $actual) {
+    $actual = trim((string)$actual);
+    if ($actual !== '') {
+        return $actual;
+    }
+    $nuevo = codigo_cliente_generar($conn, $codigo, (int)$repuesto_id);
+    $stmt = $conn->prepare("UPDATE repuestos SET Cod_Clientes = ? WHERE id = ?");
+    $id = (int)$repuesto_id;
+    $stmt->bind_param('si', $nuevo, $id);
+    $stmt->execute();
+    return $nuevo;
+}
+
+/**
  * Envía un repuesto a la web y guarda el resultado en repuestos.web_sincronizado_en / web_error.
  * Devuelve ['ok' => bool, 'error' => string|null, 'sin_conexion' => bool]
  */
@@ -46,7 +85,7 @@ function web_enviar_repuesto($conn, $repuesto_id, $tipo = 'completo') {
     }
 
     $stmt = $conn->prepare(
-        "SELECT r.id, r.codigo, r.descripcion, r.notas, r.precio, r.stock, r.imagenes, r.estado, c.nombre AS categoria
+        "SELECT r.id, r.codigo, r.Cod_Clientes, r.descripcion, r.notas, r.precio, r.stock, r.imagenes, r.estado, c.nombre AS categoria
            FROM repuestos r LEFT JOIN categorias_repuestos c ON c.id = r.categoria_id
           WHERE r.id = ?"
     );
@@ -73,6 +112,7 @@ function web_enviar_repuesto($conn, $repuesto_id, $tipo = 'completo') {
         }
         $imagenes = json_decode($r['imagenes'] ?? '[]', true);
         $datos += [
+            'codigo_cliente' => codigo_cliente_asegurar($conn, $r['id'], $r['codigo'], $r['Cod_Clientes']),
             'nombre' => $r['descripcion'],                     // en proformas la "descripción" es el nombre del repuesto
             'descripcion' => $r['notas'] ?: null,
             'precio' => (float)$r['precio'],                   // precio unitario sin IVA
